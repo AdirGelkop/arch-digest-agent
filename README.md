@@ -14,12 +14,32 @@ the architectural breakthrough, and emails me 2 ready-to-edit
 LinkedIn drafts. I review, polish, publish (human-in-the-loop).
 
 ## Architecture
-EventBridge Scheduler (cron, timezone-aware)
-  → AWS Lambda (Python 3.13, stdlib only — no external deps)
-    → RSS feeds (urllib + ElementTree)
-    → DynamoDB (dedup memory + drafts archive)
-    → Google Gemini API (free tier, key in SSM Parameter Store)
-    → SNS (email notification)
+
+```mermaid
+flowchart TD
+    EB["EventBridge Scheduler<br/>cron(0 7 ? * 1,4 *)<br/>Asia/Jerusalem TZ"] -->|"invokes (Sun & Wed 07:00)"| L
+
+    subgraph L ["AWS Lambda — arch-digest-agent"]
+        direction TB
+        F["1\. Fetch RSS feeds<br/>urllib + ElementTree<br/>(stdlib only, no deps)"]
+        D["2\. Dedup check<br/>GetItem per article URL"]
+        G["3\. Distill + draft<br/>pain → bottleneck → breakthrough<br/>2 LinkedIn drafts per article"]
+        S["4\. Persist + notify"]
+        F --> D --> G --> S
+    end
+
+    RSS["Engineering blogs<br/>AWS Architecture / Netflix / Cloudflare"] -->|HTTPS| F
+    SSM["SSM Parameter Store<br/>SecureString: Gemini API key"] -->|GetParameter| G
+    GEM["Google Gemini API<br/>gemini-flash-lite-latest<br/>free tier, retry w/ backoff"] <-->|HTTPS POST| G
+    DDB[("DynamoDB<br/>arch-digest-articles<br/>PK: article_url · on-demand")] <--> D
+    S -->|PutItem: drafts archive| DDB
+    S -->|Publish| SNS["SNS topic<br/>arch-digest-notifications"]
+    SNS -->|email| ME["Me 📱<br/>review → polish → publish<br/>(human-in-the-loop)"]
+```
+
+**Runtime:** Python 3.13 · arm64 · 256 MB · 2 min timeout · zero external dependencies
+**Security:** least-privilege IAM (scoped to the 3 exact resources), encrypted API key, public-repo-safe
+**Cost:** $0 — AWS Always-Free tier + Gemini free tier
 
 ## Cost
 $0.00. Everything runs inside AWS Always-Free tier;
