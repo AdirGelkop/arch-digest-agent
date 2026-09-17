@@ -1,5 +1,7 @@
 # ArchDigest 🤖
 
+https://medium.com/@adirgelkop/weekend-agent-challenge-archdigest-an-agent-that-reads-engineering-blogs-so-my-community-doesnt-77df82f90bf0
+
 An always-on AI agent that reads engineering blogs while you sleep
 and drafts LinkedIn post ideas for a student builder community.
 
