@@ -1,0 +1,7 @@
+{
+  "app": "python3 app.py",
+  "context": {
+    "llm_provider": "bedrock",
+    "monthly_budget_usd": 1
+  }
+}
