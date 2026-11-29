@@ -2,8 +2,9 @@
 ArchDigest — an always-on agent that reads engineering blogs
 and drafts LinkedIn post ideas for a student builder community.
 
-Flow: EventBridge (cron) -> this Lambda ->
-      RSS feeds -> DynamoDB dedup -> Gemini API -> DynamoDB save -> SNS email
+Flow: EventBridge Scheduler -> this Lambda ->
+      RSS feeds -> DynamoDB dedup -> LLM (Amazon Bedrock, or Gemini as fallback)
+      -> DynamoDB save -> SNS email
 """
 
 import json
@@ -24,19 +25,32 @@ RSS_FEEDS = [
     ("Cloudflare Blog", "https://blog.cloudflare.com/rss/"),
 ]
 
-MAX_ARTICLES_PER_RUN = 2          # keep runs small: 2 articles -> 2 Gemini calls
-GEMINI_MODEL = "gemini-flash-lite-latest"
-PARAM_NAME = "/arch-digest/gemini-api-key"
+MAX_ARTICLES_PER_RUN = 2          # keep runs small: 2 articles -> 2 LLM calls
 
 TABLE_NAME = os.environ["TABLE_NAME"]          # arch-digest-articles
 SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]    # arn:aws:sns:...
 
+# LLM provider is a config switch, not a code change:
+#   bedrock (default) -> Amazon Bedrock Converse API, IAM auth, no API key
+#   gemini            -> Google Gemini free tier, key in SSM Parameter Store
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "bedrock").lower()
+BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "us.amazon.nova-lite-v1:0")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
+GEMINI_PARAM_NAME = os.environ.get("GEMINI_PARAM_NAME", "/arch-digest/gemini-api-key")
+
 # AWS clients are created once, outside the handler,
 # so warm invocations reuse them (faster + cheaper).
-ssm = boto3.client("ssm")
 dynamodb = boto3.resource("dynamodb")
 sns = boto3.client("sns")
 table = dynamodb.Table(TABLE_NAME)
+_bedrock = None
+_ssm = None
+
+
+def log(level, message, **fields):
+    """One JSON object per line, so CloudWatch Logs Insights can filter
+    and aggregate on fields (e.g. `filter level = "ERROR"`)."""
+    print(json.dumps({"level": level, "message": message, **fields}))
 
 
 # ---------- Step 1: fetch RSS ----------
@@ -81,7 +95,7 @@ def is_new(article_url):
     return "Item" not in resp
 
 
-# ---------- Step 3: ask Gemini for drafts ----------
+# ---------- Step 3: ask the LLM for drafts ----------
 
 PROMPT_TEMPLATE = """You are a content editor for a community of CS students and junior builders.
 Below is an engineering article. Distill it and write LinkedIn post drafts.
@@ -111,19 +125,40 @@ Separate the two drafts with a line containing only: ---
 """
 
 
+def generate_drafts_bedrock(prompt):
+    """Amazon Bedrock via the Converse API. Auth is the Lambda's IAM role,
+    so there is no API key to store or rotate."""
+    global _bedrock
+    if _bedrock is None:
+        _bedrock = boto3.client("bedrock-runtime")
+    resp = _bedrock.converse(
+        modelId=BEDROCK_MODEL_ID,
+        messages=[{"role": "user", "content": [{"text": prompt}]}],
+        inferenceConfig={"maxTokens": 1200, "temperature": 0.5},
+    )
+    usage = resp.get("usage", {})
+    log("INFO", "bedrock call", model=BEDROCK_MODEL_ID,
+        input_tokens=usage.get("inputTokens"), output_tokens=usage.get("outputTokens"))
+    return resp["output"]["message"]["content"][0]["text"]
+
+
 def get_gemini_key():
-    resp = ssm.get_parameter(Name=PARAM_NAME, WithDecryption=True)
+    global _ssm
+    if _ssm is None:
+        _ssm = boto3.client("ssm")
+    resp = _ssm.get_parameter(Name=GEMINI_PARAM_NAME, WithDecryption=True)
     return resp["Parameter"]["Value"]
 
 
-def generate_drafts(api_key, article):
+def generate_drafts_gemini(prompt):
+    api_key = get_gemini_key()
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_MODEL}:generateContent?key={api_key}"
     )
     body = {
         "contents": [{
-            "parts": [{"text": PROMPT_TEMPLATE.format(**article)}]
+            "parts": [{"text": prompt}]
         }]
     }
     req = urllib.request.Request(
@@ -141,10 +176,17 @@ def generate_drafts(api_key, article):
         except urllib.error.HTTPError as e:
             if e.code == 429 and attempt < 2:
                 wait = 20 * (attempt + 1)          # 20s, then 40s
-                print(f"429 from Gemini, retrying in {wait}s...")
+                log("WARN", "429 from Gemini, backing off", wait_seconds=wait)
                 time.sleep(wait)
             else:
                 raise
+
+
+def generate_drafts(article):
+    prompt = PROMPT_TEMPLATE.format(**article)
+    if LLM_PROVIDER == "gemini":
+        return generate_drafts_gemini(prompt)
+    return generate_drafts_bedrock(prompt)
 
 
 # ---------- Step 4: persist + notify ----------
@@ -156,6 +198,7 @@ def save_article(article, drafts):
         "source": article["source"],
         "processed_at": datetime.now(timezone.utc).isoformat(),
         "drafts": drafts,
+        "llm_provider": LLM_PROVIDER,
     })
 
 
@@ -178,35 +221,44 @@ def notify(results):
 # ---------- Entry point ----------
 
 def lambda_handler(event, context):
-    api_key = get_gemini_key()
-
     # Collect candidate articles from all feeds (a few newest per feed)
     candidates = []
     for source_name, feed_url in RSS_FEEDS:
         try:
             candidates.extend(fetch_feed(source_name, feed_url)[:5])
         except Exception as e:
-            print(f"WARN: failed to fetch {source_name}: {e}")
+            log("WARN", "feed fetch failed", source=source_name, error=str(e))
 
     # Keep only articles we haven't processed, up to the per-run cap
     fresh = [a for a in candidates if is_new(a["link"])][:MAX_ARTICLES_PER_RUN]
-    print(f"Candidates: {len(candidates)}, new: {len(fresh)}")
+    log("INFO", "run started", provider=LLM_PROVIDER,
+        candidates=len(candidates), new=len(fresh))
+
+    if not candidates:
+        # Every feed failed: that's an outage, not a quiet day.
+        raise RuntimeError("All RSS feeds failed to fetch")
 
     if not fresh:
-        print("Nothing new today. Going back to sleep.")
+        log("INFO", "nothing new, going back to sleep")
         return {"processed": 0}
 
     results = []
     for article in fresh:
         try:
-            time.sleep(5)   # spacing between Gemini calls
-            drafts = generate_drafts(api_key, article)
+            if LLM_PROVIDER == "gemini":
+                time.sleep(5)   # spacing between free-tier Gemini calls
+            drafts = generate_drafts(article)
             save_article(article, drafts)
             results.append((article, drafts))
         except Exception as e:
-            print(f"ERROR processing {article['link']}: {e}")
+            log("ERROR", "article processing failed", link=article["link"], error=str(e))
 
     if results:
         notify(results)
+
+    if len(results) < len(fresh):
+        # Fail the invocation so the CloudWatch Errors alarm fires,
+        # instead of the failure hiding in the logs.
+        raise RuntimeError(f"{len(fresh) - len(results)} of {len(fresh)} articles failed")
 
     return {"processed": len(results)}
