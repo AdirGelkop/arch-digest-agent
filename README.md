@@ -73,18 +73,6 @@ cdk deploy -c notification_email=you@example.com -c llm_provider=gemini
 ```
 
 ## Lessons learned
-- **Build it, then use it.** v1 emailed me ready-made LinkedIn drafts twice a week. After running it
-  for weeks I wasn't using them: too noisy, and not in my voice. v2 sends fewer, better things,
-  2 ideas a week, and leaves the writing to me. The most useful change wasn't technical.
-- **One smart call beats many small ones.** v1 called the LLM once per article. v2 sends the week's
-  headlines in one call and lets the model compare them, which is both cheaper and gives better picks.
-- **Never trust a link the model gives you.** The code checks every link against the items it sent,
-  and drops ideas that point anywhere else. The prompt also says to use only facts from the items.
-- **Free-tier LLM APIs rate-limit hard.** v1 hit HTTP 429 from Gemini and needed backoff and spacing.
-  Bedrock with IAM auth removed both the throttling workaround and the API key.
-- **"RSS" is not one format.** Feeds mix RSS 2.0 and Atom (URL in text vs. in `href`, different date
-  formats). The parser handles both with the standard library, so the function has zero dependencies.
-- **Silent failures are the real risk of "always-on".** A failed run now raises, the alarm emails me,
-  and the schedule does not retry, so there are no duplicate emails.
-- **ClickOps doesn't scale past one person.** v1 was six manual console steps. In CDK, least-privilege
-  IAM, the alarm and the memory table are part of the design instead of a checklist.
+1. **Build it, then use it.** v1 emailed me post drafts I didn't use: too noisy. v2 sends 2 ideas a week, and the writing stays mine.
+2. **Never trust a link the model gives you.** Every link is checked against the items the model was given.
+3. **ClickOps doesn't scale.** Six manual console steps became one `cdk deploy`.
