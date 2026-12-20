@@ -1,8 +1,8 @@
 """ArchDigest infrastructure as code.
 
 Everything the agent needs, in one stack:
-Scheduler -> Lambda -> DynamoDB / Bedrock (or Gemini) -> SNS email,
-plus a failure alarm and a monthly budget so nothing breaks or bills silently.
+Scheduler (Sat 09:00) -> Lambda -> DynamoDB / Bedrock (or Gemini) -> SNS email,
+plus a failure alarm so nothing breaks silently.
 """
 
 from pathlib import Path
@@ -11,7 +11,6 @@ from aws_cdk import (
     Duration,
     RemovalPolicy,
     Stack,
-    aws_budgets as budgets,
     aws_cloudwatch as cloudwatch,
     aws_cloudwatch_actions as cw_actions,
     aws_dynamodb as dynamodb,
@@ -38,7 +37,6 @@ class ArchDigestStack(Stack):
         *,
         notification_email: str | None,
         llm_provider: str,
-        monthly_budget_usd: float,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -50,14 +48,14 @@ class ArchDigestStack(Stack):
         if llm_provider not in ("bedrock", "gemini"):
             raise ValueError("llm_provider must be 'bedrock' or 'gemini'")
 
-        # ---------- Storage: dedup + drafts archive ----------
+        # ---------- Memory: seen items (TTL) + ideas archive ----------
         table = dynamodb.Table(
             self,
-            "Articles",
-            partition_key=dynamodb.Attribute(
-                name="article_url", type=dynamodb.AttributeType.STRING
-            ),
+            "Memory",
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires_at",
             point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
                 point_in_time_recovery_enabled=False
             ),
@@ -84,7 +82,7 @@ class ArchDigestStack(Stack):
             handler="lambda_function.lambda_handler",
             code=lambda_.Code.from_asset(str(AGENT_DIR)),
             memory_size=256,
-            timeout=Duration.minutes(2),
+            timeout=Duration.minutes(3),
             reserved_concurrent_executions=1,   # one run at a time, caps runaway cost
             log_group=log_group,
             environment={
@@ -97,10 +95,15 @@ class ArchDigestStack(Stack):
         )
 
         # ---------- Least-privilege permissions ----------
-        # Only the two DynamoDB actions the code uses (not grant_read_write_data).
+        # Only the DynamoDB actions the code uses (not grant_read_write_data).
         fn.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:PutItem"],
+                actions=[
+                    "dynamodb:GetItem",
+                    "dynamodb:PutItem",
+                    "dynamodb:Query",
+                    "dynamodb:BatchWriteItem",
+                ],
                 resources=[table.table_arn],
             )
         )
@@ -130,7 +133,7 @@ class ArchDigestStack(Stack):
                 )
             )
 
-        # ---------- Schedule: Sun & Wed 07:00 Israel time ----------
+        # ---------- Schedule: every Saturday 09:00 Israel time ----------
         scheduler_role = iam.Role(
             self,
             "SchedulerRole",
@@ -141,7 +144,7 @@ class ArchDigestStack(Stack):
         scheduler.CfnSchedule(
             self,
             "Schedule",
-            schedule_expression="cron(0 7 ? * 1,4 *)",
+            schedule_expression="cron(0 9 ? * 7 *)",
             schedule_expression_timezone="Asia/Jerusalem",
             flexible_time_window=scheduler.CfnSchedule.FlexibleTimeWindowProperty(
                 mode="OFF"
@@ -168,33 +171,3 @@ class ArchDigestStack(Stack):
             treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
         )
         alarm.add_alarm_action(cw_actions.SnsAction(topic))
-
-        # ---------- Budget: email before anything bills ----------
-        budgets.CfnBudget(
-            self,
-            "MonthlyBudget",
-            budget=budgets.CfnBudget.BudgetDataProperty(
-                budget_name="arch-digest-monthly",
-                budget_type="COST",
-                time_unit="MONTHLY",
-                budget_limit=budgets.CfnBudget.SpendProperty(
-                    amount=monthly_budget_usd, unit="USD"
-                ),
-            ),
-            notifications_with_subscribers=[
-                budgets.CfnBudget.NotificationWithSubscribersProperty(
-                    notification=budgets.CfnBudget.NotificationProperty(
-                        notification_type=kind,
-                        comparison_operator="GREATER_THAN",
-                        threshold=threshold,
-                        threshold_type="PERCENTAGE",
-                    ),
-                    subscribers=[
-                        budgets.CfnBudget.SubscriberProperty(
-                            subscription_type="EMAIL", address=notification_email
-                        )
-                    ],
-                )
-                for kind, threshold in (("ACTUAL", 50), ("FORECASTED", 100))
-            ],
-        )
