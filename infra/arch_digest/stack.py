@@ -83,7 +83,6 @@ class ArchDigestStack(Stack):
             code=lambda_.Code.from_asset(str(AGENT_DIR)),
             memory_size=256,
             timeout=Duration.minutes(3),
-            reserved_concurrent_executions=1,   # one run at a time, caps runaway cost
             log_group=log_group,
             environment={
                 "TABLE_NAME": table.table_name,

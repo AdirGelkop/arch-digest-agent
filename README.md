@@ -47,7 +47,7 @@ InvokeModel on one model), no long-lived secrets on the default path
 About **$0.08 per year**. One Nova Lite call a week with up to ~20k input and 1.5k output tokens.
 Lambda, DynamoDB, SNS, Scheduler and CloudWatch stay inside the AWS Free Tier.
 Built-in caps keep it that way: one call a week, no retries, max 80 items × 300 characters,
-max 1,500 output tokens, one run at a time. Switching to the Gemini free tier makes it $0.
+max 1,500 output tokens. Switching to the Gemini free tier makes it $0.
 
 ## Deploy
 Prerequisites: an AWS account with credentials, Node.js (CDK CLI) and Python 3.12+.
